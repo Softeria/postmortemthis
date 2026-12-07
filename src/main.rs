@@ -306,6 +306,132 @@ fn strip_ansi(s: &str) -> String {
 /// lost leg costs the caller an opinion it thinks it had.
 const THIN_OUTPUT: usize = 300;
 
+#[derive(Debug, PartialEq, Eq)]
+enum CauseKind {
+    /// The plan or the credits are spent: a new login will not help.
+    Quota,
+    /// Throttled for now: the next run may well get through.
+    RateLimit,
+    /// The credentials were refused.
+    Auth,
+    Other,
+}
+
+/// What a leg's own log says killed it, roughly, so the note can say what will
+/// and will not help: a spent quota is not fixed by logging in again. Quota
+/// goes first, as its message may well mention the account or the plan. A
+/// bare 429 is only a rate limit; it is a quota when the text says so. 403 is
+/// left out of auth: it is as often a plan, a region or a model the account
+/// may not use.
+fn cause_kind(cause: &str) -> CauseKind {
+    let c = cause.to_ascii_lowercase();
+    let any = |words: &[&str]| words.iter().any(|w| c.contains(w));
+    let status = |code: &str| {
+        ["(", "code ", "status ", "statuscode=", "http "]
+            .iter()
+            .any(|p| c.contains(&format!("{p}{code}")))
+    };
+    if any(&[
+        "quota",
+        "usage limit",
+        "resource_exhausted",
+        "insufficient credits",
+        "insufficient_credits",
+        "insufficient balance",
+        "insufficient_balance",
+        "payment required",
+        "payment_required",
+    ]) || status("402")
+    {
+        CauseKind::Quota
+    } else if any(&["rate limit", "rate_limit", "ratelimit", "too many requests"]) || status("429") {
+        CauseKind::RateLimit
+    } else if any(&[
+        "unauthorized",
+        "unauthenticated",
+        "authenticat",
+        "invalid api key",
+        "invalid_api_key",
+        "token expired",
+        "token_expired",
+        "expired token",
+        "token has expired",
+        "not logged in",
+        "log in again",
+        "login again",
+        "login required",
+    ]) || status("401")
+    {
+        CauseKind::Auth
+    } else {
+        CauseKind::Other
+    }
+}
+
+/// A diagnosis's headline: the first line, which is the one that ended the
+/// leg (see kimi::failure_cause). The note is sorted by this line alone, so
+/// what it says and what it shows agree.
+fn headline(cause: &str) -> &str {
+    cause.lines().next().unwrap_or(cause).trim()
+}
+
+/// What to do about a cause, as the tail of a note. `openrouter`: the attempt
+/// that died ran on the OpenRouter key, not the agent's own login.
+fn cause_advice(r: &Report, kind: &CauseKind, openrouter: bool) -> String {
+    match (kind, openrouter) {
+        (CauseKind::Quota, false) => {
+            "Not a login problem: a new login will not help until the plan's quota resets.".into()
+        }
+        (CauseKind::Quota, true) => "The OpenRouter key is out of credits.".into(),
+        (CauseKind::RateLimit, _) => {
+            "Rate limited, which usually passes: try that agent again later.".into()
+        }
+        (CauseKind::Auth, false) => format!("To fix the login, {}.", r.agent.native_fix_hint()),
+        (CauseKind::Auth, true) => {
+            "The OpenRouter key was refused: run `postmortemthis login` or check OPENROUTER_API_KEY.".into()
+        }
+        (CauseKind::Other, _) => String::new(),
+    }
+}
+
+/// The notes on why a leg failed or fell back, and what will help.
+fn failure_notes(r: &Report) -> Vec<String> {
+    let name = r.agent.name();
+    let mut notes = Vec::new();
+    if r.fell_back {
+        let model = r.agent.openrouter_model().expect("fell back to OpenRouter, so has a model");
+        let skip = format!("To skip the wasted retry on later runs, add `--skip-native {name}`.");
+        let ran = if r.outcome == Outcome::Ok {
+            format!("so it ran on OpenRouter ({model})")
+        } else {
+            format!("so it tried OpenRouter ({model}), which failed too")
+        };
+        notes.push(match r.native_cause.as_deref() {
+            Some(cause) => {
+                let kind = cause_kind(headline(cause));
+                let advice = cause_advice(r, &kind, false);
+                let advice = if advice.is_empty() { String::new() } else { format!(" {advice}") };
+                let skip = if kind == CauseKind::RateLimit { String::new() } else { format!(" {skip}") };
+                format!("- {name}: native attempt failed ({}), {ran}.{advice}{skip}", headline(cause))
+            }
+            None => format!(
+                "- {name}: native login failed, {ran}. To restore the native login, {}. {skip}",
+                r.agent.native_fix_hint(),
+            ),
+        });
+    }
+    // A dead leg that said why: name it here too, so the reason is not
+    // left to a guess from the section's raw lines.
+    if let (Outcome::Failed(_), Some(cause)) = (&r.outcome, r.diagnosis.as_deref()) {
+        let kind = cause_kind(headline(cause));
+        let route = if r.used_openrouter { " on OpenRouter" } else { "" };
+        let advice = cause_advice(r, &kind, r.used_openrouter);
+        let advice = if advice.is_empty() { String::new() } else { format!(" {advice}") };
+        notes.push(format!("- {name}: failed{route} ({}).{advice}", headline(cause)));
+    }
+    notes
+}
+
 /// Operational notes for the calling agent: what it can fix or change on a
 /// later run. Empty when there is nothing worth saying. Kept terse and
 /// imperative because the consumer is an LLM composing the next command.
@@ -325,13 +451,7 @@ fn run_notes(
 
     for r in reports {
         let name = r.agent.name();
-        if r.fell_back {
-            notes.push(format!(
-                "- {name}: native login failed, so it ran on OpenRouter ({}). To restore the native login, {}. To skip the wasted retry on later runs, add `--skip-native {name}`.",
-                r.agent.openrouter_model().expect("fell back to OpenRouter, so has a model"),
-                r.agent.native_fix_hint(),
-            ));
-        }
+        notes.extend(failure_notes(r));
         if r.outcome == Outcome::TimedOut {
             // A timeout that came with a reason is not a slow model, and more
             // --timeout just buys more of the same error: antigravity backing
@@ -679,5 +799,112 @@ fn start_kimi_home(selected: &[Agent]) -> Option<kimi::Home> {
             eprintln!("postmortemthis: could not prepare kimi's read-only agent file ({e}); skipping kimi");
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CauseKind, cause_kind, failure_notes};
+    use crate::agents::Agent;
+    use crate::runner::{Outcome, Report};
+    use std::time::Duration;
+
+    const QUOTA: &str = "quota_exhausted (429): You've reached your monthly usage limit. Purchase extra usage or upgrade your plan";
+
+    fn report(outcome: Outcome, openrouter: bool, diagnosis: Option<&str>) -> Report {
+        Report {
+            agent: Agent::Kimi,
+            output: String::new(),
+            stderr: String::new(),
+            elapsed: Duration::ZERO,
+            outcome,
+            used_openrouter: openrouter,
+            fell_back: false,
+            native_cause: None,
+            diagnosis: diagnosis.map(str::to_string),
+        }
+    }
+
+    fn failed() -> Outcome {
+        Outcome::Failed("exit status: 1".into())
+    }
+
+    #[test]
+    fn a_spent_quota_is_not_a_login_problem() {
+        // The kimi-code message says "upgrade your plan", which must not read as auth.
+        assert_eq!(cause_kind(QUOTA), CauseKind::Quota);
+        assert_eq!(cause_kind("RESOURCE_EXHAUSTED (code 429): Individual quota reached"), CauseKind::Quota);
+        assert_eq!(cause_kind("error (402): insufficient credits"), CauseKind::Quota);
+    }
+
+    #[test]
+    fn a_bare_429_is_a_rate_limit() {
+        assert_eq!(cause_kind("rate_limited (429): too many requests"), CauseKind::RateLimit);
+        assert_eq!(cause_kind("HTTP 429"), CauseKind::RateLimit);
+    }
+
+    #[test]
+    fn a_refused_login_is_auth() {
+        assert_eq!(cause_kind("auth_failed (401): token expired"), CauseKind::Auth);
+        assert_eq!(cause_kind("APIAuthenticationError: invalid_api_key"), CauseKind::Auth);
+    }
+
+    #[test]
+    fn anything_else_is_other() {
+        assert_eq!(cause_kind("provider crashed"), CauseKind::Other);
+        // Mentions login without being refused; a 403 is often a plan or a region.
+        assert_eq!(cause_kind("model not available on this login's plan"), CauseKind::Other);
+        assert_eq!(cause_kind("forbidden (403): region not supported"), CauseKind::Other);
+    }
+
+    #[test]
+    fn a_failed_quota_leg_says_so_and_not_to_log_in() {
+        let notes = failure_notes(&report(failed(), false, Some(QUOTA)));
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains("quota_exhausted (429)") && notes[0].contains("Not a login problem"), "{notes:?}");
+        assert!(!notes[0].contains("kimi login"), "{notes:?}");
+    }
+
+    #[test]
+    fn the_note_shows_the_line_it_was_sorted_by() {
+        let notes = failure_notes(&report(failed(), false, Some("provider crashed\nauth (401): token expired")));
+        assert_eq!(notes, ["- kimi: failed (provider crashed)."]);
+    }
+
+    #[test]
+    fn a_refused_openrouter_key_is_not_the_native_login() {
+        let notes = failure_notes(&report(failed(), true, Some("auth (401): bad key")));
+        assert!(notes[0].contains("on OpenRouter") && notes[0].contains("OpenRouter key"), "{notes:?}");
+        assert!(!notes[0].contains("kimi login"), "{notes:?}");
+    }
+
+    #[test]
+    fn a_fallback_names_the_native_cause() {
+        let mut r = report(Outcome::Ok, true, None);
+        r.fell_back = true;
+        r.native_cause = Some(QUOTA.into());
+        let notes = failure_notes(&r);
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains("so it ran on OpenRouter") && notes[0].contains("Not a login problem"), "{notes:?}");
+
+        r.native_cause = Some("provider crashed".into());
+        let notes = failure_notes(&r);
+        assert!(!notes[0].contains("kimi login"), "an Other cause sends nobody to log in: {notes:?}");
+    }
+
+    #[test]
+    fn a_fallback_that_failed_too_says_so_and_why() {
+        let mut r = report(failed(), true, Some("error (402): insufficient credits"));
+        r.fell_back = true;
+        r.native_cause = Some(QUOTA.into());
+        let notes = failure_notes(&r);
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert!(notes[0].contains("which failed too"), "{notes:?}");
+        assert!(notes[1].contains("on OpenRouter") && notes[1].contains("out of credits"), "{notes:?}");
+    }
+
+    #[test]
+    fn a_timeout_gets_no_failure_note() {
+        assert!(failure_notes(&report(Outcome::TimedOut, false, Some(QUOTA))).is_empty());
     }
 }
