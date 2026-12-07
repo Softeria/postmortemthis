@@ -28,6 +28,7 @@
 //! argument is capped at 128 KiB on Linux.
 
 use anyhow::{Context, Result};
+use std::collections::HashSet;
 use std::fs::DirBuilder;
 #[cfg(unix)]
 use std::os::unix::fs::DirBuilderExt;
@@ -132,6 +133,182 @@ pub fn native_configured(share: &Path) -> bool {
             k.trim() == "default_model" && !v.trim().trim_matches('"').trim().is_empty()
         })
     })
+}
+
+/// The kimi home an attempt runs on: the user's own for the native leg, the
+/// scratch one for the OpenRouter leg (see `openrouter_home`).
+pub fn attempt_share(openrouter: bool) -> Option<PathBuf> {
+    if openrouter {
+        return home().map(|scratch| openrouter_home(&scratch));
+    }
+    // Node's os.homedir(), which kimi-code goes by, reads USERPROFILE first on
+    // Windows. share_dir honours KIMI_CODE_HOME before it looks at the home.
+    let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
+    let user = if cfg!(windows) {
+        var("USERPROFILE").or_else(|| var("HOME"))
+    } else {
+        var("HOME").or_else(|| var("USERPROFILE"))
+    };
+    Some(share_dir(Path::new(&user.unwrap_or_default())))
+}
+
+/// The session dirs under a kimi home, as they are before an attempt starts.
+/// Only names are listed, nothing is opened: `failure_cause` then reads only
+/// the sessions the attempt added.
+pub fn sessions_before(share: &Path) -> HashSet<PathBuf> {
+    let Ok(wds) = std::fs::read_dir(share.join("sessions")) else {
+        return HashSet::new();
+    };
+    wds.flatten()
+        .filter_map(|wd| std::fs::read_dir(wd.path()).ok())
+        .flat_map(|sessions| sessions.flatten().map(|s| s.path()))
+        .collect()
+}
+
+/// Why a kimi attempt died, out of kimi-code's own log for that session. On a
+/// failed turn kimi prints only "Prompt turn ended with reason: failed" and
+/// points at `logs/kimi-code.log`, which does not have the reason either. The
+/// reason - a spent quota, an expired login - is only in the session's log,
+/// `sessions/wd_*/session_*/logs/kimi-code.log`.
+///
+/// Which session is ours: kimi prints no session id on a failed turn, so it is
+/// one that was not there before the attempt (`before`, from
+/// `sessions_before`) and whose `state.json` names this repo as its cwd.
+/// Sessions that existed before, the user's own history among them, are never
+/// opened. Should another kimi have started one in the same repo meanwhile (a
+/// second run, the user's own), a failed turn beats one that is not, then the
+/// earliest: ours started first, at the spawn.
+pub fn failure_cause(share: &Path, repo: &Path, before: &HashSet<PathBuf>) -> Option<String> {
+    let repo_canon = std::fs::canonicalize(repo).ok();
+    let mut best: Option<((bool, u64), PathBuf)> = None;
+    for dir in sessions_before(share) {
+        if before.contains(&dir) {
+            continue;
+        }
+        let Some((failed, created)) = session_for(&dir, repo, repo_canon.as_deref()) else {
+            continue;
+        };
+        let rank = (!failed, created);
+        if best.as_ref().is_none_or(|(r, _)| rank < *r) {
+            best = Some((rank, dir));
+        }
+    }
+    let log = std::fs::read_to_string(best?.1.join("logs").join("kimi-code.log")).ok()?;
+    cause_from_session_log(&log)
+}
+
+/// When a session's state says it ran in `repo`: whether its last turn failed,
+/// and when it started (ms; 0 when kimi did not say, which sorts it first).
+fn session_for(dir: &Path, repo: &Path, repo_canon: Option<&Path>) -> Option<(bool, u64)> {
+    let state = std::fs::read_to_string(dir.join("state.json")).ok()?;
+    let state: serde_json::Value = serde_json::from_str(&state).ok()?;
+    let same = |cwd: &str| {
+        let cwd = Path::new(cwd);
+        cwd.is_absolute()
+            && (cwd == repo
+                || std::fs::canonicalize(cwd).ok().is_some_and(|c| Some(c.as_path()) == repo_canon))
+    };
+    let here = ["cwd", "environmentCwd"]
+        .iter()
+        .filter_map(|k| state[k].as_str())
+        .any(same);
+    here.then(|| {
+        (
+            state["lastTurnReason"] == "failed",
+            state["createdAt"].as_u64().unwrap_or(0),
+        )
+    })
+}
+
+/// The failure lines of a session log, boiled down, the one that ended the
+/// turn first: `WARN llm request failed ... errorName=quota_exhausted
+/// errorMessage="..." statusCode=429` becomes `quota_exhausted (429): ...`.
+/// Only WARN and ERROR lines count. A failed request is what ends a turn, so
+/// when there is one a bare ERROR line (a plugin that would not start, say) is
+/// left out. A retried request logs the same failure over and over, so each
+/// comes once.
+fn cause_from_session_log(log: &str) -> Option<String> {
+    const MAX_LINES: usize = 3;
+    let mut requests: Vec<String> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+    for line in log.lines() {
+        // `2026-12-07T08:36:28.065Z WARN  llm request failed  key=value ...`
+        let mut words = line.split_whitespace();
+        let level = words.nth(1).unwrap_or("");
+        if level != "WARN" && level != "ERROR" {
+            continue;
+        }
+        let fields = log_fields(line);
+        let field = |k: &str| {
+            fields
+                .iter()
+                .find(|(key, v)| *key == k && !v.trim().is_empty())
+                .map(|(_, v)| v.trim())
+        };
+        let (name, status, msg) = (field("errorName"), field("statusCode"), field("errorMessage"));
+        if name.is_some() || status.is_some() || msg.is_some() {
+            let status = status.map(|s| format!(" ({s})")).unwrap_or_default();
+            let head = format!("{}{status}", name.unwrap_or("error"));
+            requests.push(match msg {
+                Some(msg) => format!("{head}: {msg}"),
+                None => head,
+            });
+        } else if level == "ERROR" {
+            let text = line.splitn(3, char::is_whitespace).nth(2).unwrap_or("").trim();
+            errors.push(text.chars().take(300).collect());
+        }
+    }
+    let lines = if requests.is_empty() { errors } else { requests };
+    let mut out: Vec<String> = Vec::new();
+    for cause in lines.into_iter().rev() {
+        if !cause.is_empty() && !out.contains(&cause) {
+            out.push(cause);
+            if out.len() == MAX_LINES {
+                break;
+            }
+        }
+    }
+    (!out.is_empty()).then(|| out.join("\n"))
+}
+
+/// The `key=value` fields of a kimi-code log line. A value is a bare word or a
+/// double-quoted string with backslash escapes; an escaped line break or tab
+/// becomes a space, as the cause is shown on one line.
+fn log_fields(line: &str) -> Vec<(&str, String)> {
+    let mut fields = Vec::new();
+    let mut rest = line;
+    while let Some(eq) = rest.find('=') {
+        let key = rest[..eq].rsplit(char::is_whitespace).next().unwrap_or("");
+        let after = &rest[eq + 1..];
+        let (value, next) = if let Some(quoted) = after.strip_prefix('"') {
+            let mut value = String::new();
+            let mut chars = quoted.char_indices();
+            let mut end = quoted.len();
+            while let Some((i, c)) = chars.next() {
+                match c {
+                    '\\' => match chars.next() {
+                        Some((_, 'n' | 'r' | 't')) => value.push(' '),
+                        Some((_, escaped)) => value.push(escaped),
+                        None => {}
+                    },
+                    '"' => {
+                        end = i + 1;
+                        break;
+                    }
+                    _ => value.push(c),
+                }
+            }
+            (value, &quoted[end..])
+        } else {
+            let end = after.find(char::is_whitespace).unwrap_or(after.len());
+            (after[..end].to_string(), &after[end..])
+        };
+        if !key.is_empty() {
+            fields.push((key, value));
+        }
+        rest = next;
+    }
+    fields
 }
 
 /// The working-tree diff, for a leg with no shell to fetch it. None outside a
@@ -269,7 +446,108 @@ fn content_text(content: &serde_json::Value) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::final_message;
+    use super::{cause_from_session_log, failure_cause, final_message, sessions_before};
+
+    // From a kimi-code 2.9.0 session log, 2026-12-07.
+    const QUOTA: &str = r#"2026-12-07T08:36:27.074Z INFO  llm config  turnStep=0.1 provider=openai model=kimi-for-coding modelAlias=kimi-code/kimi-for-coding thinkingEffort=max systemPromptChars=202 toolCount=6
+2026-12-07T08:36:27.074Z INFO  llm request  turnStep=0.1
+2026-12-07T08:36:28.065Z WARN  llm request failed  turnStep=0.1 model=kimi-code/kimi-for-coding errorName=quota_exhausted errorMessage="You've reached your monthly usage limit for this billing cycle. Your quota will reset in the next cycle." statusCode=429
+2026-12-07T08:36:29.065Z WARN  llm request failed  turnStep=0.1 model=kimi-code/kimi-for-coding errorName=quota_exhausted errorMessage="You've reached your monthly usage limit for this billing cycle. Your quota will reset in the next cycle." statusCode=429"#;
+
+    #[test]
+    fn a_spent_quota_is_named_once() {
+        assert_eq!(
+            cause_from_session_log(QUOTA).as_deref(),
+            Some("quota_exhausted (429): You've reached your monthly usage limit for this billing cycle. Your quota will reset in the next cycle.")
+        );
+    }
+
+    #[test]
+    fn quotes_inside_a_message_survive() {
+        let log = r#"t WARN  llm request failed  errorName=auth errorMessage="token \"x\" expired" statusCode=401"#;
+        assert_eq!(cause_from_session_log(log).as_deref(), Some(r#"auth (401): token "x" expired"#));
+    }
+
+    #[test]
+    fn an_error_line_without_fields_is_kept() {
+        let log = "2026-12-07T08:36:28Z ERROR provider crashed\n2026-12-07T08:36:28Z INFO  fine";
+        assert_eq!(cause_from_session_log(log).as_deref(), Some("provider crashed"));
+    }
+
+    #[test]
+    fn a_log_with_no_failure_says_nothing() {
+        assert_eq!(cause_from_session_log("t INFO  llm request  turnStep=0.1"), None);
+    }
+
+    #[test]
+    fn the_failure_that_ended_the_turn_comes_first() {
+        let log = "t WARN  llm request failed  errorName=rate_limited statusCode=429\n\
+                   t WARN  llm request failed  errorName=auth statusCode=401";
+        assert_eq!(cause_from_session_log(log).as_deref(), Some("auth (401)\nrate_limited (429)"));
+    }
+
+    #[test]
+    fn a_failed_request_beats_a_stray_error_line() {
+        let log = "t ERROR mcp server \"x\" failed to start\n\
+                   t WARN  llm request failed  errorName=quota_exhausted statusCode=429";
+        assert_eq!(cause_from_session_log(log).as_deref(), Some("quota_exhausted (429)"));
+    }
+
+    #[test]
+    fn only_warn_and_error_lines_count() {
+        let log = "t INFO  retry ok  errorName=timeout\nt INFO  saw an ERROR in the output";
+        assert_eq!(cause_from_session_log(log), None);
+    }
+
+    #[test]
+    fn empty_fields_and_escapes_are_handled() {
+        let log = "t\tWARN  llm request failed\terrorName=\"\" statusCode=502 errorMessage=\"Bad\\nGateway\"";
+        assert_eq!(cause_from_session_log(log).as_deref(), Some("error (502): Bad Gateway"));
+    }
+
+    // From the November kimi-code logs: a JSON blob in a quoted field.
+    #[test]
+    fn an_escaped_json_field_does_not_derail_the_rest() {
+        let log = r#"t WARN  llm request failed  errorName=APIProviderQuotaExhaustedError diagnostics="{\"requestId\":\"r=1\"}" errorMessage="5-hour limit" statusCode=429"#;
+        assert_eq!(
+            cause_from_session_log(log).as_deref(),
+            Some("APIProviderQuotaExhaustedError (429): 5-hour limit")
+        );
+    }
+
+    #[test]
+    fn reads_only_the_session_this_attempt_added() {
+        let root = std::env::temp_dir().join(format!("pmt-kimi-session-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let repo = root.join("repo");
+        let other = root.join("other");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let share = root.join("share");
+        let session = |wd: &str, id: &str, cwd: &std::path::Path, created: u64, failed: bool| {
+            let dir = share.join("sessions").join(wd).join(id);
+            std::fs::create_dir_all(dir.join("logs")).unwrap();
+            let state = serde_json::json!({
+                "cwd": cwd, "createdAt": created,
+                "lastTurnReason": if failed { "failed" } else { "end_turn" },
+            });
+            std::fs::write(dir.join("state.json"), state.to_string()).unwrap();
+            let log = format!("t WARN  llm request failed  errorName={id} statusCode=1");
+            std::fs::write(dir.join("logs").join("kimi-code.log"), log).unwrap();
+        };
+        // There before the attempt, newer stamp and all: never read.
+        session("wd_repo", "old", &repo, 9_000, true);
+        let before = sessions_before(&share);
+        assert_eq!(before.len(), 1);
+        session("wd_other", "elsewhere", &other, 1_000, true);
+        session("wd_repo", "user_later", &repo, 3_000, true);
+        session("wd_repo", "ours", &repo, 2_000, true);
+        session("wd_repo", "fine_earlier", &repo, 1_500, false);
+        // Failed beats not failed, then the earliest wins.
+        assert_eq!(failure_cause(&share, &repo, &before).as_deref(), Some("ours (1)"));
+        assert_eq!(failure_cause(&root.join("nowhere"), &repo, &before), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     // Captured from kimi-code 2.6.0, session id shortened.
     const RUN: &str = r#"{"role":"meta","type":"system.version","version":"2.6.0"}

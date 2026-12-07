@@ -19,6 +19,10 @@ pub struct Report {
     /// A native attempt was made and failed, then OpenRouter was used. Drives
     /// the "your native login failed" run note.
     pub fell_back: bool,
+    /// When it fell back: why the native attempt died, if its log said. The
+    /// run note puts that next to the fallback, so a spent quota is not read as
+    /// a broken login.
+    pub native_cause: Option<String>,
     /// Why the leg died, from the agent's own log (see `Agent::diag_log`), when
     /// it died and the log said. Its own field, not folded into stderr: the run
     /// notes key off it, and some agents never leave stderr empty (kimi prints
@@ -118,9 +122,11 @@ fn run_one(agent: Agent, prompt: &str, repo: &Path, timeout: Duration, skip_nati
             used_openrouter: false,
             diagnosis: None,
             fell_back: false,
+            native_cause: None,
         };
     }
     let mut native_failed = false;
+    let mut native_cause = None;
     let mut last: Option<Report> = None;
     for (i, &openrouter) in plan.iter().enumerate() {
         let left = timeout.saturating_sub(started.elapsed());
@@ -129,6 +135,9 @@ fn run_one(agent: Agent, prompt: &str, repo: &Path, timeout: Duration, skip_nati
         }
         let mut report = run_attempt(agent, prompt, repo, left, openrouter);
         report.fell_back = native_failed && openrouter;
+        if report.fell_back {
+            report.native_cause = native_cause.clone();
+        }
         match report.outcome {
             Outcome::Ok | Outcome::TimedOut => {
                 report.elapsed = started.elapsed();
@@ -137,6 +146,7 @@ fn run_one(agent: Agent, prompt: &str, repo: &Path, timeout: Duration, skip_nati
             Outcome::Failed(_) => {
                 if !openrouter {
                     native_failed = true;
+                    native_cause = report.diagnosis.clone();
                 }
                 if i + 1 < plan.len() {
                     eprintln!(
@@ -186,6 +196,11 @@ fn run_attempt(
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
 
+    // Kimi's sessions as they are before it starts, to find the one it adds
+    // (see kimi::failure_cause).
+    let kimi_share = (agent == Agent::Kimi).then(|| crate::kimi::attempt_share(openrouter)).flatten();
+    let kimi_before = kimi_share.as_deref().map(crate::kimi::sessions_before);
+
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
@@ -198,6 +213,7 @@ fn run_attempt(
                 used_openrouter: openrouter,
                 diagnosis: None,
                 fell_back: false,
+                native_cause: None,
             };
         }
     };
@@ -229,6 +245,7 @@ fn run_attempt(
                 used_openrouter: openrouter,
                 diagnosis: None,
                 fell_back: false,
+                native_cause: None,
             };
         }
     };
@@ -252,7 +269,17 @@ fn run_attempt(
     // Unconditionally, even on success: this also deletes the log file. An
     // agent that keeps its reasons to itself (antigravity on a 429 says nothing
     // on either pipe - see Agent::diag_log) only explains itself here.
-    let diagnosis = agent.take_diagnosis().filter(|_| outcome != Outcome::Ok);
+    let mut diagnosis = agent.take_diagnosis().filter(|_| outcome != Outcome::Ok);
+    // Kimi says only "Prompt turn ended with reason: failed"; the reason is
+    // in its session log (see kimi::failure_cause).
+    // Only on a failure: kimi exits on a fatal error, and a timed-out turn may
+    // have logged a 429 it then got past, which is no reason to stop raising
+    // --timeout.
+    if let (Some(share), Some(before), Outcome::Failed(_)) = (&kimi_share, &kimi_before, &outcome)
+        && diagnosis.is_none()
+    {
+        diagnosis = crate::kimi::failure_cause(share, repo, before);
+    }
 
     Report {
         agent,
@@ -263,6 +290,7 @@ fn run_attempt(
         used_openrouter: openrouter,
         diagnosis,
         fell_back: false,
+        native_cause: None,
     }
 }
 
